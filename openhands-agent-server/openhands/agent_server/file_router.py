@@ -123,14 +123,18 @@ def _list_workspace_files(
 ) -> WorkspaceFileList:
     root = Path(path).resolve()
     if not root.is_dir():
-        raise HTTPException(status_code=400, detail="Path must be a directory")
+        raise Invalid("Path must be a directory")
     files: list[str] = []
     visited = 0
 
     def on_error(error: OSError) -> None:
-        raise HTTPException(
-            status_code=400, detail="Unable to read workspace"
-        ) from error
+        if visited == 0:
+            raise Invalid("Unable to read workspace") from error
+        logger.warning(
+            "Skipping unreadable directory during workspace file listing: %s (%s)",
+            error.filename,
+            error,
+        )
 
     def is_dir_link(entry: Path) -> bool:
         try:

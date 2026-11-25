@@ -7,6 +7,10 @@ from pydantic import BaseModel
 
 from openhands.sdk.git.exceptions import GitRepositoryError
 from openhands.sdk.git.utils import validate_git_repository
+from openhands.sdk.logger import get_logger
+
+
+logger = get_logger(__name__)
 
 
 WORKSPACE_EXCLUDED_DIRS = frozenset(
@@ -38,6 +42,13 @@ class WorkspaceRepositories(BaseModel):
     truncated: bool = False
 
 
+def _is_dir_link(entry: Path) -> bool:
+    try:
+        return entry.is_symlink() or entry.is_junction()
+    except OSError:
+        return True
+
+
 def discover_repositories(
     workspace: Path, max_depth: int = 6, limit: int = 200
 ) -> WorkspaceRepositories:
@@ -49,7 +60,15 @@ def discover_repositories(
     visited = 0
 
     def on_error(error: OSError) -> None:
-        raise GitRepositoryError(f"Cannot read directory: {error.filename}") from error
+        if visited == 0:
+            raise GitRepositoryError(
+                f"Cannot read directory: {error.filename}"
+            ) from error
+        logger.warning(
+            "Skipping unreadable directory during repository discovery: %s (%s)",
+            error.filename,
+            error,
+        )
 
     for directory, dirs, _ in os.walk(root, followlinks=False, onerror=on_error):
         current = Path(directory)
@@ -60,9 +79,7 @@ def discover_repositories(
         dirs[:] = sorted(
             name
             for name in dirs
-            if name not in WORKSPACE_EXCLUDED_DIRS
-            and not (current / name).is_symlink()
-            and not (current / name).is_junction()
+            if name not in WORKSPACE_EXCLUDED_DIRS and not _is_dir_link(current / name)
         )
         relative = current.relative_to(root)
         if (current / ".git").exists():

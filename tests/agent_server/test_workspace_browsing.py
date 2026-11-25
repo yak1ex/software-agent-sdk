@@ -1,6 +1,8 @@
+import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -261,3 +263,72 @@ def test_list_workspace_files_discovery_options(tmp_path: Path):
         "instructions.md",
         "nested/bin/file.txt",
     ]
+
+
+def test_workspace_browsing_skips_unreadable_subdirectories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    app = FastAPI()
+    app.include_router(file_router, prefix="/api")
+    app.include_router(git_router, prefix="/api")
+    client = TestClient(app)
+
+    good_repo = tmp_path / "repo-a"
+    good_repo.mkdir()
+    subprocess.run(["git", "init", str(good_repo)], check=True, capture_output=True)
+    (good_repo / "hello.txt").write_text("ok")
+
+    unreadable = tmp_path / "unreadable"
+    unreadable.mkdir()
+    (unreadable / "hidden.txt").write_text("hidden")
+
+    real_scandir = os.scandir
+    unreadable_resolved = unreadable.resolve()
+
+    def failing_scandir(path="."):
+        if Path(path).resolve() == unreadable_resolved:
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_scandir)
+
+    files_response = client.get("/api/file/list", params={"path": str(tmp_path)})
+    assert files_response.status_code == 200
+    assert files_response.json() == {
+        "files": ["repo-a/hello.txt"],
+        "truncated": False,
+    }
+
+    repos_response = client.get("/api/git/repositories", params={"path": str(tmp_path)})
+    assert repos_response.status_code == 200
+    assert repos_response.json() == {
+        "repositories": [{"path": "repo-a"}],
+        "truncated": False,
+    }
+
+
+def test_workspace_browsing_fails_when_root_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    app = FastAPI()
+    app.include_router(file_router, prefix="/api")
+    app.include_router(git_router, prefix="/api")
+    client = TestClient(app)
+
+    real_scandir = os.scandir
+    root_resolved = tmp_path.resolve()
+
+    def failing_root_scandir(path="."):
+        if Path(path).resolve() == root_resolved:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_root_scandir)
+
+    files_response = client.get("/api/file/list", params={"path": str(tmp_path)})
+    assert files_response.status_code == 400
+    assert files_response.json() == {"detail": "Unable to read workspace"}
+
+    repos_response = client.get("/api/git/repositories", params={"path": str(tmp_path)})
+    assert repos_response.status_code == 400
+    assert "Cannot read directory" in repos_response.json()["detail"]

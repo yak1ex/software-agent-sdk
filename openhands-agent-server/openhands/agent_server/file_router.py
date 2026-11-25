@@ -122,9 +122,15 @@ def _list_workspace_files(
     visited = 0
 
     def on_error(error: OSError) -> None:
-        raise HTTPException(
-            status_code=400, detail="Unable to read workspace"
-        ) from error
+        if visited == 0:
+            raise HTTPException(
+                status_code=400, detail="Unable to read workspace"
+            ) from error
+        logger.warning(
+            "Skipping unreadable directory during workspace file listing: %s (%s)",
+            error.filename,
+            error,
+        )
 
     def is_dir_link(entry: Path) -> bool:
         try:

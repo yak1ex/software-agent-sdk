@@ -1,7 +1,9 @@
 """Tests for the Cipher utility class."""
 
-from base64 import urlsafe_b64encode
+import hashlib
+from base64 import b64encode, urlsafe_b64encode
 
+import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 
@@ -229,3 +231,61 @@ def test_cipher_without_the_old_key_cannot_decrypt():
 def test_cipher_previous_keys_drop_blanks_and_the_current_key():
     cipher = Cipher("k", previous_keys=["", "  ", "k", "a", "a", "b"])
     assert cipher.previous_keys == ("a", "b")
+
+
+def test_cipher_derives_urlsafe_fernet_key(monkeypatch: pytest.MonkeyPatch):
+    """Derived Fernet keys must use URL-safe base64 for cryptography>=51."""
+    key = urlsafe_b64encode(b"b" * 32).decode("ascii")
+    std_b64 = b64encode(hashlib.sha256(key.encode()).digest())
+    assert b"+" in std_b64 and b"/" in std_b64
+
+    captured_keys: list[bytes] = []
+    real_fernet = Fernet
+
+    def tracking_fernet(derived_key: bytes) -> Fernet:
+        captured_keys.append(derived_key)
+        return real_fernet(derived_key)
+
+    monkeypatch.setattr("openhands.sdk.utils.cipher.Fernet", tracking_fernet)
+
+    prev_keys = ["old-key", "new-key"]
+    cipher = Cipher(key, previous_keys=prev_keys)
+    token = cipher.encrypt(SecretStr("urlsafe-secret"))
+    assert token is not None
+
+    decrypted = cipher.decrypt(token)
+    assert decrypted is not None
+    assert decrypted.get_secret_value() == "urlsafe-secret"
+    assert cipher.try_decrypt_str(token) == "urlsafe-secret"
+
+    expected_keys = [
+        urlsafe_b64encode(hashlib.sha256(k.encode()).digest())
+        for k in [key, *prev_keys]
+    ]
+    assert captured_keys == expected_keys
+    for derived in captured_keys:
+        assert b"+" not in derived
+        assert b"/" not in derived
+
+    # Cross-check compatibility with a directly constructed Fernet instance
+    # (which yields the same 32-byte key decoded by cryptography<=50.x).
+    direct_fernet = real_fernet(
+        urlsafe_b64encode(hashlib.sha256(key.encode()).digest())
+    )
+    legacy_style_token = direct_fernet.encrypt(b"legacy-payload").decode("ascii")
+    legacy_decrypted = cipher.decrypt(legacy_style_token)
+    assert legacy_decrypted is not None
+    assert legacy_decrypted.get_secret_value() == "legacy-payload"
+    assert cipher.is_current(legacy_style_token)
+    assert cipher.rotate(legacy_style_token) == legacy_style_token
+
+    # Key rotation from an old key whose standard base64 also has '+'/'/'
+    old_cipher = Cipher("old-key")
+    old_token = old_cipher.encrypt(SecretStr("rotated-payload"))
+    assert old_token is not None
+    assert cipher.try_decrypt_str(old_token) == "rotated-payload"
+    assert not cipher.is_current(old_token)
+    rotated_token = cipher.rotate(old_token)
+    assert rotated_token is not None and rotated_token != old_token
+    assert cipher.is_current(rotated_token)
+    assert Cipher(key).try_decrypt_str(rotated_token) == "rotated-payload"

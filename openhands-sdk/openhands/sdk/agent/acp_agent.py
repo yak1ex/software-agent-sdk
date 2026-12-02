@@ -146,6 +146,7 @@ from openhands.sdk.settings.acp_providers import (
 from openhands.sdk.tool import Tool  # noqa: TC002
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
 from openhands.sdk.utils import maybe_truncate
+from openhands.sdk.utils.process_tree import ProcessTreeGuard
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
 
@@ -2211,6 +2212,7 @@ class ACPAgent(AgentBase):
     _session_id: str | None = PrivateAttr(default=None)
     _process: Any = PrivateAttr(default=None)  # asyncio subprocess
     _process_group_id: int | None = PrivateAttr(default=None)
+    _process_tree_guard: ProcessTreeGuard | None = PrivateAttr(default=None)
     _client: Any = PrivateAttr(default=None)  # _OpenHandsACPBridge
     _filtered_reader: Any = PrivateAttr(default=None)  # StreamReader
     _stdout_filter_task: Any = PrivateAttr(default=None)  # asyncio.Task
@@ -2324,6 +2326,7 @@ class ACPAgent(AgentBase):
             self._executor is not None
             or self._process is not None
             or self._conn is not None
+            or self._process_tree_guard is not None
             or bool(self._file_credential_lifecycles)
         )
 
@@ -2936,19 +2939,24 @@ class ACPAgent(AgentBase):
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
+        guard = ProcessTreeGuard.for_subprocess(process)
         try:
-            # communicate(), not wait(): stderr is a pipe now, and a verbose npm
-            # can fill the buffer and block the exit we are waiting for.
-            _, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=_ACP_NPX_CACHE_WARM_TIMEOUT
-            )
-        except TimeoutError as exc:
-            process.kill()
-            await process.wait()
-            raise RuntimeError(
-                "ACP provider cache warm timed out after "
-                f"{_ACP_NPX_CACHE_WARM_TIMEOUT:.0f}s for {provider_key}"
-            ) from exc
+            try:
+                # communicate(), not wait(): stderr is a pipe now, and a verbose npm
+                # can fill the buffer and block the exit we are waiting for.
+                _, stderr = await asyncio.wait_for(
+                    process.communicate(), timeout=_ACP_NPX_CACHE_WARM_TIMEOUT
+                )
+            except TimeoutError as exc:
+                process.kill()
+                await process.wait()
+                raise RuntimeError(
+                    "ACP provider cache warm timed out after "
+                    f"{_ACP_NPX_CACHE_WARM_TIMEOUT:.0f}s for {provider_key}"
+                ) from exc
+        finally:
+            if guard is not None:
+                guard.close()
         if process.returncode:
             detail = _npm_failure_detail(
                 (stderr or b"").decode(errors="replace").splitlines()
@@ -3534,6 +3542,9 @@ class ACPAgent(AgentBase):
             self._process_group_id = (
                 pid if start_new_session and isinstance(pid, int) else None
             )
+            self._process_tree_guard = (
+                None if start_new_session else ProcessTreeGuard.for_subprocess(process)
+            )
             assert process.stdin is not None
             assert process.stdout is not None
             assert process.stderr is not None
@@ -3930,15 +3941,42 @@ class ACPAgent(AgentBase):
 
         process = self._process
         if process is not None:
+            group_id = self._process_group_id
             try:
-                if process.returncode is None:
-                    process.terminate()
+                if group_id is not None:
+                    group_signalled = self._signal_process_group(
+                        process, group_id, signal.SIGTERM
+                    )
+                else:
+                    group_signalled = False
+                    if process.returncode is None:
+                        process.terminate()
                 self._executor.run_async(self._wait_for_process, process, timeout=5.0)
+                if (
+                    group_id is not None
+                    and group_signalled
+                    and not self._wait_for_process_group_exit(process, group_id)
+                ):
+                    raise TimeoutError("ACP process group did not exit after SIGTERM")
             except Exception as e:
                 logger.debug("Error reaping ACP process after attempt: %s", e)
-                with contextlib.suppress(Exception):
-                    process.kill()
+                try:
+                    if group_id is None:
+                        process.kill()
+                    elif os.name == "posix" and self._signal_process_group(
+                        process, group_id, signal.SIGKILL
+                    ):
+                        self._wait_for_process_group_exit(process, group_id)
+                    self._executor.run_async(
+                        self._wait_for_process, process, timeout=5.0
+                    )
+                except Exception as kill_error:
+                    logger.debug(
+                        "Error killing ACP process after attempt: %s", kill_error
+                    )
             self._process = None
+        self._process_group_id = None
+        self._close_process_tree_guard()
 
         for task_name, task in (
             ("stdout filter", self._stdout_filter_task),
@@ -3955,6 +3993,14 @@ class ACPAgent(AgentBase):
                 )
         self._stdout_filter_task = None
         self._stderr_log_task = None
+
+        if type(process) is asyncio.subprocess.Process and self._executor is not None:
+            try:
+                self._executor.run_async(
+                    self._close_process_transport, process, timeout=5.0
+                )
+            except Exception as e:
+                logger.debug("Error closing ACP process transport after attempt: %s", e)
 
     def _reset_client_for_turn(
         self,
@@ -5331,7 +5377,9 @@ class ACPAgent(AgentBase):
                 try:
                     if group_id is None:
                         process.kill()
-                    elif self._signal_process_group(process, group_id, signal.SIGKILL):
+                    elif os.name == "posix" and self._signal_process_group(
+                        process, group_id, signal.SIGKILL
+                    ):
                         self._wait_for_process_group_exit(process, group_id)
                     if self._executor is not None:
                         self._executor.run_async(
@@ -5343,6 +5391,7 @@ class ACPAgent(AgentBase):
                     logger.debug("Error killing ACP process: %s", kill_error)
             self._process = None
             self._process_group_id = None
+        self._close_process_tree_guard()
 
         for task_name, task in (
             ("stdout filter task", self._stdout_filter_task),
@@ -5360,6 +5409,14 @@ class ACPAgent(AgentBase):
         self._stdout_filter_task = None
         self._stderr_log_task = None
 
+        if type(process) is asyncio.subprocess.Process and self._executor is not None:
+            try:
+                self._executor.run_async(
+                    self._close_process_transport, process, timeout=5.0
+                )
+            except Exception as e:
+                logger.debug("Error closing ACP process transport: %s", e)
+
         credential_failures = self._release_file_credentials_collect()
         failures.update(credential_failures)
         if discard_bindings:
@@ -5374,6 +5431,26 @@ class ACPAgent(AgentBase):
                 failures["ACP executor"] = e
             self._executor = None
         return failures
+
+    def _close_process_tree_guard(self) -> None:
+        guard = self._process_tree_guard
+        if guard is None:
+            return
+        self._process_tree_guard = None
+        try:
+            guard.close()
+        except Exception as e:
+            logger.debug("Error closing ACP process tree guard: %s", e)
+
+    @staticmethod
+    async def _close_process_transport(process: Any) -> None:
+        if type(process) is not asyncio.subprocess.Process:
+            return
+        raw_process: Any = process
+        transport = raw_process._transport
+        if isinstance(transport, asyncio.SubprocessTransport):
+            transport.close()
+            await asyncio.sleep(0)
 
     @staticmethod
     def _signal_process_group(

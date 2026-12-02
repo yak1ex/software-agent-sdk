@@ -7,10 +7,13 @@ import gc
 import json
 import os
 import signal
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import uuid
+import warnings
 import weakref
 from collections.abc import Mapping
 from concurrent.futures import Future
@@ -98,6 +101,7 @@ from openhands.sdk.skills import KeywordTrigger, Skill
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.utils.async_executor import AsyncExecutor
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.process_tree import ProcessTreeGuard
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace.local import LocalWorkspace
 
@@ -11061,3 +11065,194 @@ if sys.argv[3] == "False":
                 except BlockingIOError:
                     with suppress(ProcessLookupError):
                         os.kill(child_pid, signal.SIGKILL)
+
+
+class TestACPWindowsProcessTreeShutdown:
+    def test_close_reaps_process_tree_guard_after_terminate(self) -> None:
+        agent = _make_agent()
+        calls: list[str] = []
+        mock_process = MagicMock()
+        mock_process.terminate.side_effect = lambda: calls.append("terminate")
+        mock_guard = MagicMock()
+        mock_guard.close.side_effect = lambda: calls.append("guard")
+
+        agent._process_tree_guard = mock_guard
+        assert agent._has_runtime_resources() is True
+
+        agent._process = mock_process
+        agent._executor = MagicMock()
+        agent._conn = None
+
+        agent.close()
+
+        assert calls == ["terminate", "guard"]
+        assert agent._process_tree_guard is None
+
+    def test_close_survives_failing_process_tree_guard(self) -> None:
+        agent = _make_agent()
+        mock_guard = MagicMock()
+        mock_guard.close.side_effect = OSError("CloseHandle failed")
+        mock_executor = MagicMock()
+        agent._process = MagicMock()
+        agent._process_tree_guard = mock_guard
+        agent._executor = mock_executor
+        agent._conn = None
+
+        agent.close()
+
+        mock_guard.close.assert_called_once_with()
+        assert agent._process_tree_guard is None
+        mock_executor.close.assert_called_once_with()
+
+    def test_discard_acp_attempt_closes_process_tree_guard(self) -> None:
+        agent = _make_agent()
+        mock_guard = MagicMock()
+        agent._executor = MagicMock()
+        agent._process = None
+        agent._process_group_id = 54321
+        agent._process_tree_guard = mock_guard
+
+        agent._discard_acp_attempt()
+
+        mock_guard.close.assert_called_once_with()
+        assert agent._process_tree_guard is None
+        assert agent._process_group_id is None
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows Job Objects")
+    @pytest.mark.parametrize("leader_exited", [False, True])
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_windows_releases_descendant_writer_lock(
+        self, tmp_path, leader_exited: bool, restart: bool
+    ) -> None:
+        if sys.platform != "win32":
+            pytest.skip("Requires Windows Job Objects")
+        import msvcrt
+
+        worker = textwrap.dedent(
+            """
+            import msvcrt
+            import sys
+            import time
+
+            with open(sys.argv[1], "a+b") as lock:
+                lock.write(b"x")
+                lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                print("ready", flush=True)
+                time.sleep(120)
+            """
+        )
+        leader = textwrap.dedent(
+            """
+            import subprocess
+            import sys
+            import time
+
+            print("started", flush=True)
+            assert sys.stdin.readline().strip() == "go"
+            child = subprocess.Popen(
+                [sys.executable, "-c", sys.argv[1], sys.argv[2]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "ready"
+            print(child.pid, flush=True)
+            if sys.argv[3] == "False":
+                time.sleep(120)
+            """
+        )
+        lock_path = tmp_path / "writer.lock"
+        executor = AsyncExecutor()
+        agent = _make_agent()
+        agent._executor = executor
+
+        async def spawn() -> asyncio.subprocess.Process:
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                leader,
+                worker,
+                str(lock_path),
+                str(leader_exited),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+        def assert_lock_released(*args, **kwargs) -> None:
+            if sys.platform != "win32":
+                return
+            with lock_path.open("r+b") as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+        def run_scenario() -> int | None:
+            if sys.platform != "win32":
+                return None
+            spawned: asyncio.subprocess.Process = executor.run_async(spawn, timeout=5.0)
+            agent._process = spawned
+            agent._process_tree_guard = ProcessTreeGuard.for_subprocess(spawned)
+            assert agent._process_tree_guard is not None
+
+            assert spawned.stdout is not None
+            assert spawned.stdin is not None
+            assert (
+                executor.run_async(spawned.stdout.readline, timeout=5.0).strip()
+                == b"started"
+            )
+
+            async def start_child() -> None:
+                assert spawned.stdin is not None
+                spawned.stdin.write(b"go\n")
+                await spawned.stdin.drain()
+
+            executor.run_async(start_child, timeout=5.0)
+            local_child_pid = int(
+                executor.run_async(spawned.stdout.readline, timeout=5.0).strip()
+            )
+            if leader_exited:
+                assert executor.run_async(spawned.wait, timeout=5.0) == 0
+
+            with lock_path.open("r+b") as lock:
+                with pytest.raises(OSError):
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+            if restart:
+                with patch.object(
+                    ACPAgent, "init_state", side_effect=assert_lock_released
+                ) as initialize:
+                    agent._restart_session_after_drain_timeout(
+                        _make_state(tmp_path), on_event=lambda _: None
+                    )
+                initialize.assert_called_once()
+            else:
+                agent.close()
+                assert_lock_released()
+            return local_child_pid
+
+        child_pid: int | None = None
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                child_pid = run_scenario()
+                gc.collect()
+
+            assert not [
+                w for w in caught if "ProactorBasePipeTransport" in str(w.message)
+            ]
+        finally:
+            agent.close()
+            if child_pid is not None:
+                try:
+                    assert_lock_released()
+                except OSError:
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(child_pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )

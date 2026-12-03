@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -53,6 +54,45 @@ class SendMessageDummyAgent(AgentBase):
                 llm_message=Message(role="assistant", content=[TextContent(text="ok")]),
             )
         )
+
+
+@pytest.mark.parametrize("provider", ["openhands", "codex", "opencode", "antigravity"])
+def test_workspace_context_reaches_every_turn_without_changing_user_text(
+    tmp_path, provider
+):
+    agent = (
+        SendMessageDummyAgent()
+        if provider == "openhands"
+        else ACPAgent(acp_command=[provider, "acp"])
+    )
+    # This is the effective runtime workspace; no UI workspace selection exists.
+    workspace = tmp_path / "allocated-worktree"
+    workspace.mkdir()
+    conversation = LocalConversation(agent=agent, workspace=str(workspace))
+    try:
+        for text in ("Review the report", "Continue after resume"):
+            conversation.send_message(text)
+            event = conversation.state.events[-1]
+            assert isinstance(event, MessageEvent)
+            assert event.llm_message.content == [TextContent(text=text)]
+            context = next(
+                c.text
+                for c in event.extended_content
+                if c.text.startswith("<WORKSPACE_CONTEXT>")
+            )
+            assert json.loads(context.splitlines()[1])["working_dir"] == str(workspace)
+            if isinstance(agent, ACPAgent):
+                # A resumed ACP session has already received its one-time suffix.
+                agent._suffix_install_state = "installed"
+                prompt = agent._build_acp_prompt(event)
+                assert prompt is not None
+                assert any(getattr(block, "text", None) == context for block in prompt)
+            else:
+                assert context in [
+                    getattr(c, "text", None) for c in event.to_llm_message().content
+                ]
+    finally:
+        conversation.close()
 
 
 def test_send_message_with_string_creates_correct_message():
@@ -890,8 +930,8 @@ def test_send_message_activates_skill_on_trigger_match():
     assert user_event.llm_message.content[0].text == user_text
 
     # ... the recalled knowledge rides alongside it in extended_content.
-    assert len(user_event.extended_content) == 1
-    assert "Use list comprehensions" in user_event.extended_content[0].text
+    assert len(user_event.extended_content) == 2
+    assert "Use list comprehensions" in user_event.extended_content[1].text
     assert user_event.activated_skills == ["python_tips"]
 
     # The state records the activation so later turns can skip the skill.
@@ -899,11 +939,10 @@ def test_send_message_activates_skill_on_trigger_match():
 
     # The fold into the LLM payload happens at to_llm_message() time.
     llm_message = user_event.to_llm_message()
-    assert len(llm_message.content) == 2
+    assert len(llm_message.content) == 3
     assert isinstance(llm_message.content[0], TextContent)
     assert llm_message.content[0].text == user_text
-    assert isinstance(llm_message.content[1], TextContent)
-    assert llm_message.content[1].text == user_event.extended_content[0].text
+    assert llm_message.content[1:] == user_event.extended_content
 
 
 def test_send_message_skips_already_activated_skill():
@@ -924,10 +963,11 @@ def test_send_message_skips_already_activated_skill():
     first_event, second_event = user_events
 
     assert first_event.activated_skills == ["python_tips"]
-    assert len(first_event.extended_content) == 1
+    assert len(first_event.extended_content) == 2
 
     assert second_event.activated_skills == []
-    assert second_event.extended_content == []
+    assert len(second_event.extended_content) == 1
+    assert second_event.extended_content[0].text.startswith("<WORKSPACE_CONTEXT>")
 
     # Recorded once, not duplicated.
     assert conversation.state.activated_knowledge_skills == ["python_tips"]
@@ -945,7 +985,8 @@ def test_send_message_without_trigger_match_leaves_event_plain():
     user_event = conversation.state.events[-1]
     assert isinstance(user_event, MessageEvent)
     assert user_event.activated_skills == []
-    assert user_event.extended_content == []
+    assert len(user_event.extended_content) == 1
+    assert user_event.extended_content[0].text.startswith("<WORKSPACE_CONTEXT>")
     assert conversation.state.activated_knowledge_skills == []
 
 
@@ -959,7 +1000,8 @@ def test_send_message_without_agent_context_leaves_event_plain():
     user_event = conversation.state.events[-1]
     assert isinstance(user_event, MessageEvent)
     assert user_event.activated_skills == []
-    assert user_event.extended_content == []
+    assert len(user_event.extended_content) == 1
+    assert user_event.extended_content[0].text.startswith("<WORKSPACE_CONTEXT>")
     assert conversation.state.activated_knowledge_skills == []
 
 
@@ -983,9 +1025,9 @@ def test_send_message_activates_all_matching_skills():
     # Activation order is deterministic: AgentContext.skills declaration order.
     assert user_event.activated_skills == ["python_tips", "testing_framework"]
     # All matched skills are merged into a single extended_content block.
-    assert len(user_event.extended_content) == 1
-    assert "Use list comprehensions" in user_event.extended_content[0].text
-    assert "Use pytest" in user_event.extended_content[0].text
+    assert len(user_event.extended_content) == 2
+    assert "Use list comprehensions" in user_event.extended_content[1].text
+    assert "Use pytest" in user_event.extended_content[1].text
     assert conversation.state.activated_knowledge_skills == [
         "python_tips",
         "testing_framework",
@@ -1004,7 +1046,7 @@ def test_send_message_user_message_suffix_without_skill_match():
     user_event = conversation.state.events[-1]
     assert isinstance(user_event, MessageEvent)
     assert user_event.activated_skills == []
-    assert [c.text for c in user_event.extended_content] == [
+    assert [c.text for c in user_event.extended_content[1:]] == [
         "Always cite your sources."
     ]
     assert conversation.state.activated_knowledge_skills == []

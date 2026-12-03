@@ -2469,7 +2469,26 @@ class LocalConversation(BaseConversation):
                 )  # new message resets terminal states
 
             activated_skill_names: list[str] = []
-            extended_content: list[TextContent] = []
+            # Runtime data belongs alongside the user text, not in a profile or
+            # a CLI-specific instruction file. Repeat it on every turn so ACP
+            # resumes and agents whose commands change cwd keep the same base.
+            workspace_context = (
+                json.dumps({"working_dir": str(self.workspace.working_dir)})
+                .replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+            )
+            extended_content = [
+                TextContent(
+                    text=(
+                        "<WORKSPACE_CONTEXT>\n"
+                        f"{workspace_context}\n"
+                        "This is the conversation workspace root. Resolve "
+                        "workspace-relative paths against it even if a command "
+                        "changes its current directory.\n"
+                        "</WORKSPACE_CONTEXT>"
+                    )
+                )
+            ]
 
             # Handle per-turn user message (i.e., knowledge agent trigger)
             if self.agent.agent_context:

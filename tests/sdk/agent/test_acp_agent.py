@@ -188,11 +188,11 @@ def _make_state(tmp_path) -> ConversationState:
 
 def test_logs_matching_acp_provider_version(caplog):
     with caplog.at_level("INFO"):
-        _log_acp_provider_version("codex-acp", "2.2.2")
+        _log_acp_provider_version("codex-acp", "2.14.1")
 
     assert "provider=codex" in caplog.text
-    assert "pinned_version='2.2.2'" in caplog.text
-    assert "reported_version='2.2.2'" in caplog.text
+    assert "pinned_version='2.14.1'" in caplog.text
+    assert "reported_version='2.14.1'" in caplog.text
     assert "mismatch" not in caplog.text
 
 
@@ -621,7 +621,7 @@ def _codex_init_response() -> MagicMock:
     response = MagicMock()
     response.agent_info = MagicMock()
     response.agent_info.name = "codex-acp"
-    response.agent_info.version = "2.2.2"
+    response.agent_info.version = "2.14.1"
     response.auth_methods = []
     return response
 

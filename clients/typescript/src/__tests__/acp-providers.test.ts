@@ -81,7 +81,7 @@ describe('ACP provider credential descriptors', () => {
       'npx',
       '-y',
       '--prefer-offline',
-      '@agentclientprotocol/codex-acp@2.2.2',
+      '@agentclientprotocol/codex-acp@2.14.1',
     ]);
     expect(codex.default_session_mode).toBe('agent-full-access');
   });
